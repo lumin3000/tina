@@ -106,6 +106,8 @@ void* tina_swap(tina* from, tina* to, void* value);
 #define TINA_ABI_riscv32f (__riscv && __riscv_xlen == 32 && __riscv_flen == 32)
 // 雙精度浮點 (RV32D)
 #define TINA_ABI_riscv32d (__riscv && __riscv_xlen == 32 && __riscv_flen == 64)
+// wasm via emscripten — uses emscripten_fiber API instead of asm SP swap
+#define TINA_ABI_wasm (__EMSCRIPTEN__)
 
 #ifndef TINA_NO_CRT
 	#include <stdlib.h>
@@ -816,6 +818,138 @@ void* tina_yield(tina* coro, void* value){
 	asm("  addi sp, sp, 0x38");          // Deallocate stack space
 	asm("  mv a0, a2");                  // Set return value to a2
 	asm("  ret");                        // Return
+#elif TINA_ABI_wasm
+	// wasm 上没有可控 SP/寄存器,无法汇编切栈,改用 emscripten 的 fiber API.
+	//
+	// Native ABI:_stack_pointer 是"汇编现场可生成的 SP" — 第一次 swap 时
+	//            from->_stack_pointer 是 NULL 也无所谓,汇编当场把 SP 写进去.
+	// Wasm ABI:_stack_pointer 必须是"提前存在的 fiber 对象指针" —
+	//          第一次 swap 时 from->_stack_pointer == NULL 等于把 NULL 传给 fiber_swap,
+	//          undefined 行为.必须在 swap 入口把 NULL 补成"当前 fiber".
+	//
+	// 解决:维护 TLS current_fiber,_tina_swap 入口把 *sp_from == NULL 补成 current_fiber.
+	#include <emscripten/fiber.h>
+	#include <string.h>
+	#include <stdlib.h>
+
+	#ifndef TINA_WASM_ASYNCIFY_STACK_SIZE
+		// 每个 fiber 的 asyncify stack — 保存 Asyncify unwind 状态.
+		// QuickJS 解释器栈深,初版给充足,profile 后可收紧.
+		#define TINA_WASM_ASYNCIFY_STACK_SIZE (4*1024*1024)
+	#endif
+
+	typedef struct {
+		emscripten_fiber_t fiber;
+		char asyncify_stack[TINA_WASM_ASYNCIFY_STACK_SIZE] __attribute__((aligned(16)));
+	} _tina_wasm_aux;
+
+	// === TLS 状态 ===
+
+	// 主线程 fiber(对应"当前 thread"的执行上下文),需要 init_from_current_context 一次
+	static _Thread_local emscripten_fiber_t _tina_wasm_main_fiber;
+	static _Thread_local int _tina_wasm_main_inited = 0;
+	static _Thread_local char _tina_wasm_main_asyncify_stack[TINA_WASM_ASYNCIFY_STACK_SIZE]
+		__attribute__((aligned(16)));
+
+	// 当前在跑哪个 fiber.swap 时用来给 *sp_from == NULL 的 caller 补一个合法 fiber 指针.
+	static _Thread_local emscripten_fiber_t* _tina_wasm_current_fiber = NULL;
+
+	// value 中转 — fiber_swap 没有 value 参数
+	static _Thread_local void* _tina_wasm_value = NULL;
+
+	// 确保 main_fiber 已 init,并保证 current_fiber 非 NULL.
+	// 第一次进入 _tina_swap / _tina_init_stack 时调一次.
+	static emscripten_fiber_t* _tina_wasm_ensure_current_fiber(void) {
+		if (!_tina_wasm_main_inited) {
+			emscripten_fiber_init_from_current_context(
+				&_tina_wasm_main_fiber,
+				_tina_wasm_main_asyncify_stack,
+				TINA_WASM_ASYNCIFY_STACK_SIZE
+			);
+			_tina_wasm_current_fiber = &_tina_wasm_main_fiber;
+			_tina_wasm_main_inited = 1;
+		}
+		return _tina_wasm_current_fiber;
+	}
+
+	// fiber entry 必须 void(*)(void*),进入新 coro fiber 时跑.
+	static void _tina_wasm_fiber_entry(void* arg) {
+		tina* coro = (tina*)arg;
+		// 进入这个 fiber 时,我们就是 current 了
+		_tina_wasm_current_fiber = (emscripten_fiber_t*)coro->_stack_pointer;
+		_tina_start(coro);
+		// _tina_start 永不返回(完成后 yield 出最终值)
+	}
+
+	// _tina_init_stack:在 wasm 下创建 fiber + 让协程启动跑到第一次 yield.
+	tina* _tina_init_stack(tina* coro, void** sp_loc, void* sp_top) {
+		(void)sp_top;  // wasm 下 sp_top 不再代表 SP
+
+		// 单独 malloc aux:_tina_wasm_aux 含几 MB asyncify_stack,
+		// 不能塞进 coro->buffer(会跟 coro 结构体本身重叠).
+		// 注:aux 不释放.生产代码应在协程销毁时 free(可在 tina 结构体外部跟踪).
+		_tina_wasm_aux* aux = (_tina_wasm_aux*)aligned_alloc(16, sizeof(_tina_wasm_aux));
+		memset(aux, 0, sizeof(*aux));
+
+		// c_stack 用 coro->buffer 里 coro 结构体之后到 canary 之前的空间
+		void* c_stack_bottom = (void*)(((uintptr_t)((uint8_t*)coro + sizeof(tina)) + 15)
+		                                & ~(uintptr_t)15);
+		void* c_stack_top = (uint8_t*)coro->buffer + coro->size - sizeof(coro->_canary);
+		size_t c_stack_size = (uintptr_t)c_stack_top - (uintptr_t)c_stack_bottom;
+
+		emscripten_fiber_init(
+			&aux->fiber,
+			_tina_wasm_fiber_entry,
+			coro,
+			c_stack_bottom,
+			c_stack_size,
+			aux->asyncify_stack,
+			TINA_WASM_ASYNCIFY_STACK_SIZE
+		);
+
+		// 协程的 _stack_pointer 永远存 fiber 指针
+		coro->_stack_pointer = &aux->fiber;
+
+		// 确保 main_fiber 已 init,作为切回的目标
+		emscripten_fiber_t* caller_fiber = _tina_wasm_ensure_current_fiber();
+
+		// dummy._stack_pointer 也要指向 main_fiber.tina_init 里:
+		//   *sp_loc = &dummy._stack_pointer
+		// 协程第一次 yield 时会通过 _tina_swap 把 main_fiber 当 to.
+		*sp_loc = caller_fiber;
+
+		// 切到协程让它跑到 _tina_start 里第一次 tina_yield(coro, coro).
+		// 那次 yield 会通过 _tina_swap 切回这里,我们再返回.
+		_tina_wasm_value = NULL;
+		_tina_wasm_current_fiber = &aux->fiber;
+		emscripten_fiber_swap(caller_fiber, &aux->fiber);
+		// swap 回来 — 协程已挂起.current_fiber 已被对面 swap 回 caller_fiber.
+		_tina_wasm_current_fiber = caller_fiber;
+
+		return coro;
+	}
+
+	// _tina_swap:核心切换原语.
+	// Native ABI 假设 *sp_from 可以现场写入(汇编生成).Wasm 下需要"提前有一个 fiber".
+	// 所以入口处:如果 *sp_from == NULL,就把它补成当前 fiber 指针.
+	void* _tina_swap(void** sp_from, void** sp_to, void* value) {
+		// 关键:tina_resume 里 this_fiber = TINA_EMPTY,_stack_pointer == NULL.
+		// Native 时无所谓,wasm 必须补.
+		if (*sp_from == NULL) {
+			*sp_from = _tina_wasm_ensure_current_fiber();
+		}
+
+		emscripten_fiber_t* from = (emscripten_fiber_t*)(*sp_from);
+		emscripten_fiber_t* to = (emscripten_fiber_t*)(*sp_to);
+
+		_tina_wasm_value = value;
+		_tina_wasm_current_fiber = to;
+		emscripten_fiber_swap(from, to);
+		// swap 回来 — 此时 current 已经是 from 自己了
+		_tina_wasm_current_fiber = from;
+
+		return _tina_wasm_value;
+	}
 #else
 	#error Unhandled target CPU/ABI/Compiler combination!
 #endif
